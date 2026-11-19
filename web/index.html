@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kilobots Toolkit</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+      background: #e6e6e6;
+      color: #1c1c1c;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+    }
+    main {
+      max-width: 28rem;
+      margin: 1.5rem auto;
+      background: #f4f4f4;
+      border: 1px solid #bdbdbd;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+    }
+    h1 {
+      margin: 0;
+      padding: 0.7rem 0.9rem;
+      font-size: 1rem;
+      font-weight: 600;
+      background: #f7f7f7;
+      border-bottom: 1px solid #d0d0d0;
+    }
+    section {
+      margin: 0.75rem;
+      padding: 0.7rem;
+      border: 1px solid #c8c8c8;
+      background: #fafafa;
+    }
+    section h2 {
+      margin: 0 0 0.6rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+    p {
+      margin: 0.4rem 0 0;
+      font-size: 0.82rem;
+      line-height: 1.35;
+    }
+    .row, .commands, .calib-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+    }
+    button, label.file input {
+      font: inherit;
+      font-size: 0.85rem;
+    }
+    button {
+      padding: 0.35rem 0.7rem;
+      border: 1px solid #8d8d8d;
+      background: #f3f3f3;
+      border-radius: 2px;
+    }
+    button:hover:enabled {
+      background: #fff;
+    }
+    button:disabled {
+      color: #888;
+    }
+    button[aria-pressed="true"] {
+      background: #d7e6f5;
+      border-color: #5b87b5;
+    }
+    label.file {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.85rem;
+    }
+    label.field {
+      display: grid;
+      grid-template-columns: 7rem 1fr;
+      align-items: center;
+      gap: 0.4rem;
+      margin: 0.3rem 0;
+      font-size: 0.85rem;
+    }
+    input[type="number"] {
+      width: 5rem;
+      font: inherit;
+      font-size: 0.85rem;
+    }
+    #log {
+      width: 100%;
+      height: 7rem;
+      box-sizing: border-box;
+      font-family: ui-monospace, monospace;
+      font-size: 0.75rem;
+      resize: vertical;
+    }
+    #status {
+      margin: 0;
+      padding: 0.35rem 0.7rem;
+      border-top: 1px solid #c8c8c8;
+      background: #eee;
+      font-size: 0.8rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Kilobots Toolkit</h1>
+
+    <section>
+      <h2>Overhead controller</h2>
+      <div class="row">
+        <button id="connect" type="button">Connect</button>
+        <button id="disconnect" type="button" disabled>Disconnect</button>
+      </div>
+      <p>Uses Web Serial at 38400 baud, 8N1. Chrome or Edge, served from localhost.</p>
+    </section>
+
+    <section>
+      <h2>Upload program</h2>
+      <label class="file">Program:
+        <input id="hex" type="file" accept=".hex,text/plain">
+      </label>
+      <p id="program-name">No file selected.</p>
+      <div class="row">
+        <button id="bootload" type="button" disabled>Bootload</button>
+        <button id="upload" type="button" disabled>Upload</button>
+        <button id="stop" type="button" disabled>Stop</button>
+      </div>
+      <p>Bootload first, until the robots enter the bootloader. Upload repeats the program until Stop.</p>
+    </section>
+
+    <section>
+      <h2>Send commands</h2>
+      <div class="commands" id="commands"></div>
+    </section>
+
+    <section>
+      <h2>Calibration</h2>
+      <label class="field">Unique ID <input id="uid" type="number" min="0" max="65535" value="0"></label>
+      <label class="field">Turn left <input id="left" type="number" min="0" max="255" value="0"></label>
+      <label class="field">Turn right <input id="right" type="number" min="0" max="255" value="0"></label>
+      <label class="field">Straight L <input id="straight-left" type="number" min="0" max="255" value="0"></label>
+      <label class="field">Straight R <input id="straight-right" type="number" min="0" max="255" value="0"></label>
+      <div class="calib-actions">
+        <button id="test-uid" type="button" disabled>Test ID</button>
+        <button id="test-left" type="button" disabled>Test left</button>
+        <button id="test-right" type="button" disabled>Test right</button>
+        <button id="test-straight" type="button" disabled>Test straight</button>
+        <button id="calib-save" type="button" disabled>Save</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Serial input</h2>
+      <textarea id="log" readonly></textarea>
+      <div class="row">
+        <button id="clear-log" type="button">Clear</button>
+      </div>
+    </section>
+
+    <p id="status" role="status">Loading protocol module.</p>
+  </main>
+
+  <script>
+    var Module = {
+      onRuntimeInitialized: function () {
+        if (window.startApp) window.startApp();
+      }
+    };
+  </script>
+  <script src="kiloprotocol.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
