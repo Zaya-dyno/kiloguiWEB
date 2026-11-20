@@ -1,15 +1,20 @@
 /* Browser side of the overhead-controller link.
 
    Packet bytes come from the WebAssembly module (kiloprotocol.js).
-   This file only opens the serial port, writes those bytes, and draws the page.
+   Web Serial is used when the operating system already exposes the
+   controller as a serial port. Otherwise ftdi.js talks to the FT232R
+   over WebUSB. This file writes the packet bytes and draws the page.
 */
 
 (function () {
-  var port = null;
-  var writer = null;
-  var reader = null;
-  var readerPaused = false;
-  var readGeneration = 0;
+  var FTDI_VENDOR = 0x0403;
+  var FTDI_PRODUCT = 0x6001;
+  var link = null;
+  var idleStatus = "connected.";
+  var preferUsb = false;
+  var ignoredSerial = [];
+  var ignoredUsb = [];
+  var connecting = false;
   var session = 0;
   var latched = null;
   var hexLoaded = false;
@@ -74,7 +79,7 @@
   }
 
   function connected() {
-    return writer !== null;
+    return link !== null;
   }
 
   function setPressed() {
@@ -93,23 +98,8 @@
   }
 
   async function writePacket(bytes) {
-    if (!writer) throw new Error("disconnected");
-    /* A pending read keeps the USB serial driver from flushing a write on some
-       FTDI adapters, so the one bootload packet never reaches the controller. */
-    readerPaused = true;
-    if (reader) {
-      try { await reader.cancel(); } catch (err) { /* read loop releases the lock */ }
-    }
-    var spins = 0;
-    while (reader && spins < 50) {
-      await sleep(10);
-      spins++;
-    }
-    try {
-      await writer.write(new Uint8Array(bytes));
-    } finally {
-      readerPaused = false;
-    }
+    if (!link) throw new Error("disconnected");
+    await link.write(bytes);
   }
 
   function stopSending() {
@@ -117,9 +107,9 @@
     latched = null;
     setPressed();
     return enqueueWrite(function () {
-      if (!writer) return;
+      if (!link) return;
       return writePacket(commandPacket(types.stop)).then(function () {
-        if (connected()) setStatus("connected.");
+        if (connected()) setStatus(idleStatus);
       });
     });
   }
@@ -132,10 +122,10 @@
     }
     if (type === types.ledtoggle) {
       await enqueueWrite(function () {
-        if (!writer) return;
+        if (!link) return;
         return writePacket(commandPacket(type));
       });
-      setStatus("connected.");
+      setStatus(idleStatus);
       return;
     }
     /* The controller ignores a packet until 132 bytes line up in its circular
@@ -150,7 +140,7 @@
     var sent = 0;
     while (mine === session && latched === name && sent < 4) {
       await enqueueWrite(function () {
-        if (mine !== session || !writer) return;
+        if (mine !== session || !link) return;
         return writePacket(commandPacket(type));
       });
       sent++;
@@ -180,7 +170,7 @@
       await sleep(delay);
       if (mine !== session || latched !== "upload") break;
       await enqueueWrite(function () {
-        if (mine !== session || !writer) return;
+        if (mine !== session || !link) return;
         return writePacket(uploadPacket(index % length)).then(function () {
           index++;
           if (mine === session) setStatus("uploading, packet " + index + ".");
@@ -198,7 +188,7 @@
       setPressed();
     }
     return enqueueWrite(function () {
-      if (!writer) return;
+      if (!link) return;
       var prelude = replace ? writePacket(commandPacket(types.stop)) : Promise.resolve();
       return prelude.then(function () {
         return writePacket(calibPacket(mode, value));
@@ -217,35 +207,29 @@
     logEl.scrollTop = logEl.scrollHeight;
   }
 
-  async function readLoop(generation) {
-    while (port && port.readable && generation === readGeneration) {
-      if (readerPaused) {
-        await sleep(20);
-        continue;
-      }
-      reader = port.readable.getReader();
-      try {
-        for (;;) {
-          if (readerPaused) break;
-          var result = await reader.read();
-          if (result.done) break;
-          if (result.value) appendLog(result.value);
-        }
-      } catch (err) {
-        if (!readerPaused && generation === readGeneration) {
-          setStatus(err.message || "serial read failed");
-          break;
-        }
-      } finally {
-        if (reader) {
-          reader.releaseLock();
-          reader = null;
-        }
-      }
-    }
+  function userClosedChooser(err) {
+    return err && err.name === "NotFoundError";
   }
 
-  function openPort(selected) {
+  function gestureBlocked(err) {
+    return err && (err.name === "SecurityError" || err.name === "NotAllowedError");
+  }
+
+  function hasUsb() {
+    return "usb" in navigator && typeof KiloFtdi !== "undefined";
+  }
+
+  function isOverheadPort(port) {
+    if (!port.getInfo) return false;
+    var info = port.getInfo();
+    return info.usbVendorId === FTDI_VENDOR && info.usbProductId === FTDI_PRODUCT;
+  }
+
+  function isOverheadDevice(device) {
+    return device.vendorId === FTDI_VENDOR && device.productId === FTDI_PRODUCT;
+  }
+
+  function openSerial(selected) {
     return enqueueWrite(function () {
       return selected.open({
         baudRate: 38400,
@@ -259,13 +243,174 @@
            bootload packet is lost while it reboots. */
         return selected.setSignals({ dataTerminalReady: false, requestToSend: false });
       }).then(function () {
-        port = selected;
-        writer = port.writable.getWriter();
-        readGeneration++;
-        readLoop(readGeneration);
+        var writer = selected.writable.getWriter();
+        var reader = null;
+        var readerPaused = false;
+        var stopped = false;
+
+        /* A pending read keeps the USB serial driver from flushing a write on
+           some FTDI adapters, so the one bootload packet never reaches the
+           controller. */
+        async function readLoop() {
+          while (!stopped && selected.readable) {
+            if (readerPaused) {
+              await sleep(20);
+              continue;
+            }
+            reader = selected.readable.getReader();
+            try {
+              for (;;) {
+                if (readerPaused || stopped) break;
+                var result = await reader.read();
+                if (result.done) break;
+                if (result.value) appendLog(result.value);
+              }
+            } catch (err) {
+              if (!readerPaused && !stopped) {
+                setStatus(err.message || "serial read failed");
+                break;
+              }
+            } finally {
+              if (reader) {
+                reader.releaseLock();
+                reader = null;
+              }
+            }
+          }
+        }
+
+        link = {
+          write: async function (bytes) {
+            readerPaused = true;
+            if (reader) {
+              try { await reader.cancel(); } catch (err) { /* read loop releases the lock */ }
+            }
+            var spins = 0;
+            while (reader && spins < 50) {
+              await sleep(10);
+              spins++;
+            }
+            try {
+              await writer.write(new Uint8Array(bytes));
+            } finally {
+              readerPaused = false;
+            }
+          },
+          close: function () {
+            stopped = true;
+            readerPaused = true;
+            var cancel = reader ? reader.cancel() : Promise.resolve();
+            return cancel.catch(function () {}).then(function () {
+              try { writer.releaseLock(); } catch (err) { /* already released */ }
+              return selected.close();
+            });
+          }
+        };
+        preferUsb = false;
+        idleStatus = "connected.";
+        readLoop();
         setEnabled();
-        setStatus("connected.");
+        setStatus(idleStatus);
       });
+    });
+  }
+
+  function openUsb(device) {
+    return enqueueWrite(function () {
+      return KiloFtdi.open(device, appendLog, function (err) {
+        if (link) setStatus(err && err.message ? err.message : "USB read failed");
+      }).then(function (opened) {
+        link = opened;
+        preferUsb = true;
+        idleStatus = "connected over USB.";
+        setEnabled();
+        setStatus(idleStatus);
+      }).catch(function (err) {
+        preferUsb = false;
+        throw err;
+      });
+    });
+  }
+
+  function requestUsb() {
+    if (!hasUsb()) {
+      setStatus("No serial port for the controller, and this browser has no WebUSB.");
+      return Promise.resolve();
+    }
+    return navigator.usb.requestDevice({
+      filters: [{ vendorId: FTDI_VENDOR, productId: FTDI_PRODUCT }]
+    }).then(function (device) {
+      preferUsb = true;
+      return openUsb(device);
+    }, function (err) {
+      if (userClosedChooser(err)) {
+        preferUsb = false;
+        return;
+      }
+      throw err;
+    });
+  }
+
+  function useUsb() {
+    return navigator.usb.getDevices().then(function (devices) {
+      for (var i = 0; i < devices.length; i++) {
+        if (ignoredUsb.indexOf(devices[i]) === -1 && isOverheadDevice(devices[i])) {
+          return openUsb(devices[i]).catch(function (err) {
+            ignoredUsb.push(devices[i]);
+            throw err;
+          });
+        }
+      }
+      return requestUsb();
+    });
+  }
+
+  function requestSerial() {
+    if (!("serial" in navigator)) return useUsb();
+    return navigator.serial.requestPort({
+      filters: [{ usbVendorId: FTDI_VENDOR, usbProductId: FTDI_PRODUCT }]
+    }).then(openSerial, function (err) {
+      if (!userClosedChooser(err) || !hasUsb()) throw err;
+      /* An empty serial list is how the browser reports that the OS has no
+         FTDI serial driver. The chooser consumes the click, so a second USB
+         prompt on this same click can be blocked. */
+      preferUsb = true;
+      return useUsb().catch(function (usbErr) {
+        if (gestureBlocked(usbErr)) {
+          setStatus("No serial port for the controller. Press Connect again to use USB.");
+          return;
+        }
+        throw usbErr;
+      });
+    });
+  }
+
+  function connect() {
+    if (connected() || connecting) return;
+    if (!("serial" in navigator) && !hasUsb()) {
+      setStatus("This browser has no Web Serial or WebUSB. Open this page in Chrome or Edge.");
+      return;
+    }
+    connecting = true;
+    var portsPromise = ("serial" in navigator) ? navigator.serial.getPorts() : Promise.resolve([]);
+    portsPromise.then(function (ports) {
+      var port = null;
+      for (var i = 0; i < ports.length; i++) {
+        if (ignoredSerial.indexOf(ports[i]) === -1 && isOverheadPort(ports[i])) port = ports[i];
+      }
+      if (port) {
+        return openSerial(port).catch(function () {
+          ignoredSerial.push(port);
+          return requestSerial();
+        });
+      }
+      if (preferUsb || !("serial" in navigator)) return useUsb();
+      return requestSerial();
+    }).catch(function (err) {
+      if (userClosedChooser(err)) return;
+      fail(err);
+    }).then(function () {
+      connecting = false;
     });
   }
 
@@ -273,19 +418,11 @@
     session++;
     latched = null;
     setPressed();
-    readGeneration++;
     return enqueueWrite(function () {
-      var closing = port;
-      var cancel = reader ? reader.cancel() : Promise.resolve();
-      return cancel.catch(function () {}).then(function () {
-        if (writer) {
-          try { writer.releaseLock(); } catch (err) { /* already released */ }
-          writer = null;
-        }
-        port = null;
-        if (!closing) return;
-        return closing.close();
-      }).catch(function () {}).then(function () {
+      var closing = link;
+      link = null;
+      var done = closing ? closing.close() : Promise.resolve();
+      return Promise.resolve(done).catch(function () {}).then(function () {
         setEnabled();
         setStatus("disconnected.");
       });
@@ -306,7 +443,7 @@
   }
 
   function fail(err) {
-    setStatus(err && err.message ? err.message : "serial error");
+    setStatus(err && err.message ? err.message : "connection error");
   }
 
   window.startApp = function () {
@@ -341,16 +478,7 @@
       document.getElementById("test-left"), document.getElementById("test-right"),
       document.getElementById("test-straight"), document.getElementById("calib-save"));
 
-    connectBtn.addEventListener("click", function () {
-      if (!("serial" in navigator)) {
-        setStatus("This browser has no Web Serial. Open this page in Chrome or Edge from http://localhost.");
-        return;
-      }
-      navigator.serial.requestPort().then(openPort).catch(function (err) {
-        if (err && err.name === "NotFoundError") return;
-        fail(err);
-      });
-    });
+    connectBtn.addEventListener("click", connect);
     disconnectBtn.addEventListener("click", function () {
       disconnect().catch(fail);
     });
