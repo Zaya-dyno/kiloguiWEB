@@ -58,8 +58,8 @@ var KiloFtdi = (function () {
 
   function claimError(err) {
     var message = err && err.message ? err.message : "USB open failed";
-    if (err && (err.name === "NetworkError" || err.name === "SecurityError" || /claim|access|busy|protected/i.test(message))) {
-      return new Error("USB could not claim the controller. If a serial port is listed, press Connect and choose that.");
+    if (err && (err.name === "NetworkError" || err.name === "SecurityError" || /claim|access|busy|protected|denied/i.test(message))) {
+      return new Error("USB could not claim the controller. Choose its serial port instead. On Ubuntu, stop brltty if it has taken this device.");
     }
     return new Error(message);
   }
@@ -112,18 +112,35 @@ var KiloFtdi = (function () {
     }).then(function () {
       return vendor(device, 4, LINE_8N1, CONTROL_INDEX);
     }).then(function () {
+      /* 1 ms latency so the tail of a 132-byte packet is not held in the chip. */
+      return vendor(device, 0x09, 1, CONTROL_INDEX);
+    }).then(function () {
       return vendor(device, 1, MODEM_IDLE, CONTROL_INDEX);
+    }).then(function () {
+      return vendor(device, 0, 1, CONTROL_INDEX);
+    }).then(function () {
+      return vendor(device, 0, 2, CONTROL_INDEX);
     }).then(function () {
       reading = true;
       readLoop();
       return {
         write: function (bytes) {
-          return device.transferOut(2, bytes).then(function (result) {
-            if (!result || result.status !== "ok") throw new Error("USB write failed");
-            if (typeof result.bytesWritten === "number" && result.bytesWritten !== bytes.byteLength) {
-              throw new Error("USB write was short");
-            }
-          });
+          var view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          var offset = 0;
+          function next() {
+            if (offset >= view.length) return Promise.resolve();
+            var end = Math.min(offset + PACKET, view.length);
+            var chunk = new Uint8Array(view.subarray(offset, end));
+            offset = end;
+            return device.transferOut(2, chunk).then(function (result) {
+              if (!result || result.status !== "ok") throw new Error("USB write failed");
+              if (typeof result.bytesWritten === "number" && result.bytesWritten !== chunk.byteLength) {
+                throw new Error("USB write was short");
+              }
+              return next();
+            });
+          }
+          return next();
         },
         close: shut
       };

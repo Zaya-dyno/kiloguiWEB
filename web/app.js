@@ -12,6 +12,7 @@
   var link = null;
   var idleStatus = "connected.";
   var preferUsb = false;
+  var usbOnNextClick = false;
   var ignoredSerial = [];
   var ignoredUsb = [];
   var connecting = false;
@@ -240,8 +241,13 @@
         bufferSize: 1024
       }).then(function () {
         /* Leave DTR and RTS off. Asserting them resets the controller and the
-           bootload packet is lost while it reboots. */
-        return selected.setSignals({ dataTerminalReady: false, requestToSend: false });
+           bootload packet is lost while it reboots. Some drivers reject this
+           call; the port is still usable at 38400 8N1. */
+        return selected.setSignals({ dataTerminalReady: false, requestToSend: false }).catch(function () {});
+      }).then(function () {
+        /* Opening the port can pulse DTR and enter the board bootloader for
+           about a second. Wait that out before accepting commands. */
+        return sleep(1200);
       }).then(function () {
         var writer = selected.writable.getWriter();
         var reader = null;
@@ -279,6 +285,20 @@
           }
         }
 
+        function onUnplug() {
+          if (stopped) return;
+          stopped = true;
+          if (link) {
+            link = null;
+            session++;
+            latched = null;
+            setPressed();
+            setEnabled();
+            setStatus("Controller disconnected.");
+          }
+        }
+        selected.addEventListener("disconnect", onUnplug);
+
         link = {
           write: async function (bytes) {
             readerPaused = true;
@@ -299,6 +319,7 @@
           close: function () {
             stopped = true;
             readerPaused = true;
+            selected.removeEventListener("disconnect", onUnplug);
             var cancel = reader ? reader.cancel() : Promise.resolve();
             return cancel.catch(function () {}).then(function () {
               try { writer.releaseLock(); } catch (err) { /* already released */ }
@@ -320,8 +341,25 @@
       return KiloFtdi.open(device, appendLog, function (err) {
         if (link) setStatus(err && err.message ? err.message : "USB read failed");
       }).then(function (opened) {
+        function onUsbUnplug(event) {
+          if (!event.device || event.device !== device || !link) return;
+          link = null;
+          session++;
+          latched = null;
+          setPressed();
+          setEnabled();
+          setStatus("Controller disconnected.");
+          navigator.usb.removeEventListener("disconnect", onUsbUnplug);
+        }
+        navigator.usb.addEventListener("disconnect", onUsbUnplug);
+        var originalClose = opened.close;
+        opened.close = function () {
+          navigator.usb.removeEventListener("disconnect", onUsbUnplug);
+          return originalClose();
+        };
         link = opened;
         preferUsb = true;
+        usbOnNextClick = false;
         idleStatus = "connected over USB.";
         setEnabled();
         setStatus(idleStatus);
@@ -374,9 +412,9 @@
       /* An empty serial list is how the browser reports that the OS has no
          FTDI serial driver. The chooser consumes the click, so a second USB
          prompt on this same click can be blocked. */
-      preferUsb = true;
       return useUsb().catch(function (usbErr) {
         if (gestureBlocked(usbErr)) {
+          usbOnNextClick = true;
           setStatus("No serial port for the controller. Press Connect again to use USB.");
           return;
         }
@@ -392,6 +430,15 @@
       return;
     }
     connecting = true;
+    if (usbOnNextClick && hasUsb()) {
+      usbOnNextClick = false;
+      useUsb().catch(function (err) {
+        if (!userClosedChooser(err)) fail(err);
+      }).then(function () {
+        connecting = false;
+      });
+      return;
+    }
     var portsPromise = ("serial" in navigator) ? navigator.serial.getPorts() : Promise.resolve([]);
     portsPromise.then(function (ports) {
       var port = null;
