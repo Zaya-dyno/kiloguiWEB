@@ -156,9 +156,18 @@
       setStatus("Select a program file first.");
       return;
     }
-    if (latched) {
+    if (latched === "upload") {
       await stopSending();
       return;
+    }
+    /* Bootload and the other commands stay latched while the controller
+       repeats them. One Upload click stops that broadcast, then starts
+       sending the program. */
+    var replace = latched !== null;
+    if (replace) {
+      session++;
+      latched = null;
+      setPressed();
     }
     var mine = ++session;
     latched = "upload";
@@ -167,6 +176,12 @@
     var length = Module._kilo_upload_length();
     var index = 0;
     setStatus("uploading.");
+    if (replace) {
+      await enqueueWrite(function () {
+        if (mine !== session || !link) return;
+        return writePacket(commandPacket(types.stop));
+      });
+    }
     while (mine === session && latched === "upload") {
       await sleep(delay);
       if (mine !== session || latched !== "upload") break;
